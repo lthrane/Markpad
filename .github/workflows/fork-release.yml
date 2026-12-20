@@ -1,0 +1,157 @@
+# The fork's release: Windows x64 only, signed for the updater with the fork's
+# own key. Upstream's build.yml and publish-packages.yml are disabled in this
+# repository's settings, not edited, so syncing with upstream stays a merge.
+#
+# The key never meets the build. `build` installs the whole npm and cargo
+# dependency tree and gets no secret: it makes an unsigned installer (the
+# updater artifacts are switched off in fork/tauri.fork.json). `sign` runs in
+# the protected `release` environment, whose only secret is a 1Password service
+# account token that can read one vault (the signing key and its password); it
+# installs nothing but the pinned Tauri CLI, signs the installer, and publishes
+# the release with latest.json.
+#
+# Versions: upstream's version plus `-leon-thrane.N`, N counting this fork's
+# releases of that upstream version. Stamped into the manifests for the build
+# only; nothing is committed.
+name: Fork release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tauri_cli: ${{ steps.version.outputs.tauri_cli }}
+      pubkey: ${{ steps.version.outputs.pubkey }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fork version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = refs/heads/master ] || { echo "::error::Release from master only, not $GITHUB_REF."; exit 1; }
+          base=$(node -p "require('./package.json').version")
+          n=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq "[.[] | select(.tagName | startswith(\"v$base-leon-thrane.\"))] | length")
+          version="$base-leon-thrane.$((n + 1))"
+          tauri_cli=$(node -p "require('./package-lock.json').packages['node_modules/@tauri-apps/cli'].version")
+          echo "Releasing $version (Tauri CLI $tauri_cli)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tauri_cli=$tauri_cli" >> "$GITHUB_OUTPUT"
+          echo "pubkey=$(jq -r .plugins.updater.pubkey fork/tauri.fork.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Stamp the fork version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          sed -i -E "0,/^version = \".*\"/s//version = \"$VERSION\"/" src-tauri/Cargo.toml
+          (cd src-tauri && cargo update -p Markpad --precise "$VERSION")
+          grep -m1 '^version' src-tauri/Cargo.toml
+
+      - name: Build the Windows installer
+        run: npm run tauri build -- --bundles nsis --config fork/tauri.fork.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
+          path: dist
+
+      - name: Install the Tauri CLI
+        run: npm install --global --ignore-scripts "@tauri-apps/cli@${{ needs.version.outputs.tauri_cli }}"
+
+      # 1Password's own action, pinned to the commit of v5.0.2.
+      - name: Read the signing key from 1Password
+        id: key
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8
+        with:
+          export-env: false
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          PRIVATE_KEY: op://gja3ooo4hhjzyuvzumtlsfwgde/yuyikmcfqho6kcgmjaa5iimnaq/private_key
+          PASSWORD: op://gja3ooo4hhjzyuvzumtlsfwgde/yuyikmcfqho6kcgmjaa5iimnaq/password
+
+      - name: Sign the installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.key.outputs.PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.key.outputs.PASSWORD }}
+          PUBKEY: ${{ needs.version.outputs.pubkey }}
+        run: |
+          set -euo pipefail
+          setup=$(ls dist/*-setup.exe)
+          tauri signer sign "$setup"
+          # The signature's key id must be the public key's in
+          # fork/tauri.fork.json, or every update would be refused.
+          key_id() { base64 -d | sed -n 2p | base64 -d | head -c 10 | tail -c 8 | od -An -tx1 | tr -d ' \n'; }
+          want=$(printf '%s' "$PUBKEY" | key_id)
+          got=$(key_id < "$setup.sig")
+          [ -n "$want" ] && [ "$want" = "$got" ] || { echo "::error::Signed with key $got, but the app trusts $want."; exit 1; }
+          echo "Signed with key $got"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          setup=$(ls dist/*-setup.exe); name=$(basename "$setup")
+          sha=$(sha256sum "$setup" | cut -d' ' -f1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$name"
+          jq -n --arg version "$VERSION" --arg notes "See https://github.com/$GITHUB_REPOSITORY/releases/tag/v$VERSION" \
+                --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg url "$url" --arg sig "$(tr -d '\r\n' < "$setup.sig")" \
+                '{version: $version, notes: $notes, pub_date: $pub_date, platforms: {"windows-x86_64": {url: $url, signature: $sig}}}' > latest.json
+          cat > notes.md <<NOTES
+          Markpad $VERSION: upstream Markpad with this fork's changes ([FORK.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/FORK.md)). Windows x64 only.
+
+          - Installer: \`$name\`
+          - SHA-256: \`$sha\`
+
+          The installer is not Authenticode-signed: Windows SmartScreen shows it as an unrecognized app.
+          NOTES
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Markpad $VERSION" --notes-file notes.md "$setup" "$setup.sig" latest.json

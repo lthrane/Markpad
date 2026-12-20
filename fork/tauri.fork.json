@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/lthrane/Markpad/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3NEFBNThCQjhEQTI0NDYKUldSR0pOcTRpNlZLNXhwTzloQ0I4TXJaRmJjR0xtZ2lYNlJtdmtndUdZeU9ONE5ZdFhxOGQ4N3EK"
+    }
+  }
+}

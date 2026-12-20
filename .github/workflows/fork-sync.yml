@@ -1,0 +1,63 @@
+# Weekly: when upstream has published a release this fork does not contain
+# yet, merge it into a branch and open a pull request against master. Merging
+# that pull request and running "Fork release" ships it.
+#
+# A conflict fails this run (GitHub notifies the repository owner of a failed
+# scheduled run) and nothing is pushed: the merge is then done by hand.
+#
+# A pull request opened with GITHUB_TOKEN starts no workflows, so the tests run
+# when it is merged (test.yml runs on every push to master).
+name: Fork sync
+
+on:
+  schedule:
+    - cron: '17 9 * * 1' # Mondays, 09:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Merge upstream's latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: sftwrdotdev/Markpad
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$tag:refs/tags/$tag"
+          if git merge-base --is-ancestor "$tag" HEAD; then
+            echo "master already contains upstream $tag."
+            exit 0
+          fi
+          branch="sync/$tag"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "$branch exists already: its pull request is waiting."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          if ! git merge --no-edit -m "Merge upstream $tag" "$tag"; then
+            echo "::error::Merging upstream $tag into master conflicts in: $(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            git merge --abort
+            exit 1
+          fi
+          git push origin "$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base master --head "$branch" \
+            --title "Sync with upstream $tag" \
+            --body "Upstream released [$tag](https://github.com/$UPSTREAM/releases/tag/$tag). This merges it into master without conflicts. Merging runs the tests (test.yml); then run *Fork release* to ship it."
