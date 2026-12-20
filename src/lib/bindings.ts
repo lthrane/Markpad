@@ -34,7 +34,7 @@ export const commands = {
 	 *  `split_blocks`: the preview's form, with `BLOCK_SEPARATOR` between
 	 *  top-level blocks. The export asks for the plain document.
 	 */
-	renderMarkdown: (content: string, splitBlocks: boolean | null) => __TAURI_INVOKE<string>("render_markdown", { content, splitBlocks }),
+	renderMarkdown: (content: string, splitBlocks: boolean | null, documentPath: string | null) => __TAURI_INVOKE<string>("render_markdown", { content, splitBlocks, documentPath }),
 	/**
 	 *  The ranges the editor should colour, from the same parse the preview uses.
 	 * 
@@ -42,13 +42,18 @@ export const commands = {
 	 *  document and 24 ms for a 1.7 MB one, which is small but not nothing, and
 	 *  Monaco asks for this on every edit.
 	 */
-	markdownSemanticSpans: (content: string, frontMatterLines: number) => __TAURI_INVOKE<SemanticSpan[]>("markdown_semantic_spans", { content, frontMatterLines }),
+	markdownSemanticSpans: (content: string, frontMatterLines: number, documentPath: string | null) => __TAURI_INVOKE<SemanticSpan[]>("markdown_semantic_spans", { content, frontMatterLines, documentPath }),
 	/**
 	 *  `front_matter_lines` is how many leading lines are front matter, which the
 	 *  frontend decides (`frontMatterFenceLines`); the same for the one below.
+	 * 
+	 *  `document_path` is the file the markdown is from, if it has one: a bare
+	 *  `[[Note]]` is a link only when `Note.md` is beside it (`NoteExists` in
+	 *  markdown.rs). All three commands that read wikilinks take it, so the
+	 *  preview, the outline and the editor's colouring agree on which are links.
 	 *  Off the main thread like `markdown_semantic_spans`: Monaco asks on every edit.
 	 */
-	markdownOutline: (markdown: string, frontMatterLines: number) => __TAURI_INVOKE<Outline>("markdown_outline", { markdown, frontMatterLines }),
+	markdownOutline: (markdown: string, frontMatterLines: number, documentPath: string | null) => __TAURI_INVOKE<Outline>("markdown_outline", { markdown, frontMatterLines, documentPath }),
 	/**
 	 *  The launch's files, handed once to the launch window. Every window asks;
 	 *  the others, and any later ask, get only what was routed to them, so a new

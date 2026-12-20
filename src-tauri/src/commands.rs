@@ -5,7 +5,9 @@ use crate::fs_safety::{
     atomic_write, canonical_identity, encode_text, ensure_path_within_root, read_to_string_lossy,
     resolve_image_directory, safe_path_component,
 };
-use crate::markdown::{build_markdown_preview, convert_markdown_with, outline, Outline};
+use crate::markdown::{
+    build_markdown_preview, convert_markdown_with, note_exists_beside, outline, Outline,
+};
 use crate::window_runtime::{self, WatcherState};
 use std::fs;
 use std::path::Path;
@@ -91,14 +93,24 @@ pub async fn open_markdown_preview(
 
 /// `front_matter_lines` is how many leading lines are front matter, which the
 /// frontend decides (`frontMatterFenceLines`); the same for the one below.
+///
+/// `document_path` is the file the markdown is from, if it has one: a bare
+/// `[[Note]]` is a link only when `Note.md` is beside it (`NoteExists` in
+/// markdown.rs). All three commands that read wikilinks take it, so the
+/// preview, the outline and the editor's colouring agree on which are links.
 /// Off the main thread like `markdown_semantic_spans`: Monaco asks on every edit.
 #[tauri::command]
 #[specta::specta]
 pub async fn markdown_outline(
     markdown: String,
     front_matter_lines: usize,
+    document_path: Option<String>,
 ) -> Result<Outline, String> {
-    blocking(move || Ok(outline(&markdown, front_matter_lines))).await
+    blocking(move || {
+        let note_exists = note_exists_beside(document_path.as_deref());
+        Ok(outline(&markdown, front_matter_lines, &note_exists))
+    })
+    .await
 }
 
 /// The ranges the editor should colour, from the same parse the preview uses.
@@ -111,11 +123,14 @@ pub async fn markdown_outline(
 pub async fn markdown_semantic_spans(
     content: String,
     front_matter_lines: usize,
+    document_path: Option<String>,
 ) -> Result<Vec<crate::semantic::SemanticSpan>, String> {
     blocking(move || {
+        let note_exists = note_exists_beside(document_path.as_deref());
         Ok(crate::semantic::semantic_spans(
             &content,
             front_matter_lines,
+            &note_exists,
         ))
     })
     .await
@@ -128,11 +143,14 @@ pub async fn markdown_semantic_spans(
 pub async fn render_markdown(
     content: String,
     split_blocks: Option<bool>,
+    document_path: Option<String>,
 ) -> Result<String, String> {
     blocking(move || {
+        let note_exists = note_exists_beside(document_path.as_deref());
         Ok(convert_markdown_with(
             &content,
             split_blocks.unwrap_or(false),
+            &note_exists,
         ))
     })
     .await

@@ -983,7 +983,7 @@ import { followActiveFile } from './sessions/fileWatch.svelte.js';
 	// moved the tab to the new file and cleared its folds by then.
 	async function renderMarkdownPreview(raw: string) {
 		const body = getMarkdownBodyWithoutFrontMatter(raw);
-		return stampImageGeneration(await commands.renderMarkdown(body, true));
+		return stampImageGeneration(await commands.renderMarkdown(body, true, tabManager.activeTab?.path || null));
 	}
 
 	async function renderTabPreviewFromRaw(tab: Tab) {

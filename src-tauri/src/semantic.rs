@@ -111,7 +111,11 @@ struct ByteSpan {
 /// Non-overlapping is a requirement, not a nicety: Monaco's semantic tokens are
 /// delta-encoded from one token to the next, and two tokens covering the same
 /// character produce a negative delta that the decoder reads as a new line.
-pub fn semantic_spans(content: &str, front_matter_lines: usize) -> Vec<SemanticSpan> {
+pub fn semantic_spans(
+    content: &str,
+    front_matter_lines: usize,
+    note_exists: crate::markdown::NoteExists,
+) -> Vec<SemanticSpan> {
     let lines: Vec<&str> = content.split('\n').collect();
     let mut raw: Vec<(ByteSpan, SemanticKind)> = Vec::new();
 
@@ -127,7 +131,7 @@ pub fn semantic_spans(content: &str, front_matter_lines: usize) -> Vec<SemanticS
         collect_node(node, &lines, &mut raw);
     }
     front_matter_spans(&lines, front_matter_lines, &mut raw);
-    app_syntax_spans(&lines, &mut raw);
+    app_syntax_spans(&lines, &mut raw, note_exists);
 
     // Sort, then keep the first claim on any character. The order matters: an
     // inline construct nested in another (`**bold `code`**`) has both claiming
@@ -652,19 +656,27 @@ fn emit_pipes_on_line(lines: &[&str], line_no: usize, out: &mut Vec<(ByteSpan, S
 /// the parse above cannot report them — see the note at the top of this module
 /// for why it is handed the raw buffer anyway. Both are scanned the same way the
 /// rewriter scans them, and both are line-local.
-fn app_syntax_spans(lines: &[&str], out: &mut Vec<(ByteSpan, SemanticKind)>) {
+fn app_syntax_spans(
+    lines: &[&str],
+    out: &mut Vec<(ByteSpan, SemanticKind)>,
+    note_exists: crate::markdown::NoteExists,
+) {
     math_spans(lines, out);
-    wikilink_spans(lines, out);
+    wikilink_spans(lines, out, note_exists);
 }
 
 /// `[[…]]` and `![[…]]`, found by the renderer's own patterns and rules
-/// (`wikilink_ranges`): a `[[note]]` without a heading, one inside code, and
-/// one followed by `(` all stay literal in the preview, so they stay
+/// (`wikilink_ranges`): a `[[note]]` whose note is not there, one inside code,
+/// and one followed by `(` all stay literal in the preview, so they stay
 /// uncoloured here.
-fn wikilink_spans(lines: &[&str], out: &mut Vec<(ByteSpan, SemanticKind)>) {
+fn wikilink_spans(
+    lines: &[&str],
+    out: &mut Vec<(ByteSpan, SemanticKind)>,
+    note_exists: crate::markdown::NoteExists,
+) {
     let content = lines.join("\n");
     let line_starts = line_starts(lines);
-    for (start, end, opener) in crate::markdown::wikilink_ranges(&content) {
+    for (start, end, opener) in crate::markdown::wikilink_ranges(&content, note_exists) {
         if end < start + opener + 2 {
             continue;
         }
@@ -867,7 +879,7 @@ mod tests {
 
     /// `spans` for a buffer whose first `front_matter_lines` are front matter.
     fn spans_after(text: &str, front_matter_lines: usize) -> Vec<(String, u32, u32, u32)> {
-        semantic_spans(text, front_matter_lines)
+        semantic_spans(text, front_matter_lines, &crate::markdown::no_notes)
             .into_iter()
             .map(|s| (kind_name(s.kind), s.line, s.start, s.len))
             .collect()
@@ -964,6 +976,23 @@ mod tests {
                 "{text:?}: {kinds:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_bare_wikilink_is_coloured_only_when_its_note_is_there() {
+        // The same rule as the preview's: `[[Notes]]` is a link when the note
+        // exists, and literal (so uncoloured) when it does not.
+        let there = |note: &str| note == "Notes.md";
+        let kinds = |text: &str| -> Vec<String> {
+            semantic_spans(text, 0, &there)
+                .into_iter()
+                .map(|s| kind_name(s.kind))
+                .collect()
+        };
+        assert!(kinds("[[Notes]]\n").contains(&"wikilink".to_string()));
+        assert!(!kinds("[[Other]]\n")
+            .iter()
+            .any(|k| k.starts_with("wikilink")));
     }
 
     #[test]
@@ -1093,7 +1122,7 @@ mod tests {
     #[test]
     fn spans_never_overlap() {
         let text = "# Head `code` **bold _mixed_**\n\n> quote with `tick`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
-        let mut seen: Vec<(u32, u32, u32)> = semantic_spans(text, 0)
+        let mut seen: Vec<(u32, u32, u32)> = semantic_spans(text, 0, &crate::markdown::no_notes)
             .into_iter()
             .map(|s| (s.line, s.start, s.len))
             .collect();

@@ -27,18 +27,24 @@ type OutlineModel = Pick<Monaco.editor.ITextModel, 'getVersionId' | 'getValue'>;
  * folding and symbol providers asking at once share one call.
  */
 export type Outline = { anchors: HeadingAnchor[]; folds: Monaco.languages.FoldingRange[] };
-export function createDocumentOutline() {
-	let outlineCache: { model: OutlineModel; version: number; outline: Promise<Outline> } | null = null;
+export function createDocumentOutline(
+	/** The open document's path, if it has one: a bare `[[Note]]` is a heading's link text only when `Note.md` is beside it. */
+	documentPath: () => string | null | undefined = () => null,
+) {
+	let outlineCache: { model: OutlineModel; version: number; path: string | null; outline: Promise<Outline> } | null = null;
 
 	function documentOutline(model: OutlineModel): Promise<Outline> {
 		const version = model.getVersionId();
-		if (outlineCache?.model === model && outlineCache.version === version) return outlineCache.outline;
+		const path = documentPath() || null;
+		if (outlineCache?.model === model && outlineCache.version === version && outlineCache.path === path) {
+			return outlineCache.outline;
+		}
 
 		const markdown = model.getValue();
 		const outline = (
-			commands.markdownOutline(markdown, frontMatterFenceLines(markdown)) as Promise<Outline>
+			commands.markdownOutline(markdown, frontMatterFenceLines(markdown), path) as Promise<Outline>
 		).catch(() => ({ anchors: [], folds: [] }));
-		outlineCache = { model, version, outline };
+		outlineCache = { model, version, path, outline };
 		return outline;
 	}
 

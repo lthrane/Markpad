@@ -390,7 +390,7 @@ async function buildExportArticle(
 	{ embedImages = true }: { embedImages?: boolean } = {},
 ): Promise<{ root: HTMLElement; embeddedImages: number; missingImages: number }> {
 	const body = getMarkdownBodyWithoutFrontMatter(ctx.rawContent);
-	const rendered = await commands.renderMarkdown(body, null);
+	const rendered = await commands.renderMarkdown(body, null, ctx.tabPath || null);
 	// The export used to write `rendered` to disk untouched. comrak runs with
 	// `unsafe_ = true`, so a script the preview had filtered out was still live
 	// in the exported file — and the exported file has no CSP of the app's, gets

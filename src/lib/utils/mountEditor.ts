@@ -235,7 +235,10 @@ export function mountEditor(deps: MountEditorDeps): () => void {
 	// The colours that come from the renderer rather than from the grammar's
 	// regexes (`utils/semanticTokens.ts`). Registered once per editor, beside the
 	// completion provider, and disposed with it.
-	const { provider: semanticTokensProvider } = createMarkdownSemanticTokensProvider(monaco);
+	const { provider: semanticTokensProvider } = createMarkdownSemanticTokensProvider(
+		monaco,
+		() => tabManager.activeTab?.path,
+	);
 	const semanticTokens = monaco.languages.registerDocumentSemanticTokensProvider(
 	MARKDOWN_LANGUAGE_ID,
 	semanticTokensProvider,
