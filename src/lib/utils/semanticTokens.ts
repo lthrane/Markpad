@@ -122,22 +122,27 @@ export function encodeSemanticTokens(spans: readonly SemanticSpan[]): Uint32Arra
  * cache is one entry deep because the only version that matters is the current
  * one — an edit invalidates it by definition.
  */
-export function createMarkdownSemanticTokensProvider(monaco: typeof import('monaco-editor')) {
+export function createMarkdownSemanticTokensProvider(
+	monaco: typeof import('monaco-editor'),
+	/** The open document's path, if it has one: a bare `[[Note]]` is coloured as a link only when `Note.md` is beside it. */
+	documentPath: () => string | null | undefined = () => null,
+) {
 	const legend = { tokenTypes: [...TOKEN_TYPES], tokenModifiers: [...TOKEN_MODIFIERS] };
-	let cache: { uri: string; version: number; tokens: Uint32Array } | null = null;
+	let cache: { uri: string; version: number; path: string | null; tokens: Uint32Array } | null = null;
 
 	const tokensFor = async (model: import('monaco-editor').editor.ITextModel) => {
 		const uri = model.uri.toString();
 		const version = model.getVersionId();
-		if (cache && cache.uri === uri && cache.version === version) return cache.tokens;
+		const path = documentPath() || null;
+		if (cache && cache.uri === uri && cache.version === version && cache.path === path) return cache.tokens;
 
 		const content = model.getValue();
-		const spans = await commands.markdownSemanticSpans(content, frontMatterFenceLines(content));
+		const spans = await commands.markdownSemanticSpans(content, frontMatterFenceLines(content), path);
 		// The model can have moved on while Rust was parsing. Returning tokens
 		// for text that is no longer there would paint the wrong ranges, so the
 		// stale answer is cached against its own version and Monaco asks again.
 		const tokens = encodeSemanticTokens(spans);
-		cache = { uri, version, tokens };
+		cache = { uri, version, path, tokens };
 		return tokens;
 	};
 

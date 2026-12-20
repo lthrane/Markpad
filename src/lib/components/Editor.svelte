@@ -661,7 +661,7 @@
 	// class reading the preview's `--md-h1`…`--md-h6`, which are only set while
 	// coloured headings are on; the size is Monaco's per-line font size and
 	// line height, which scroll sync reads back through `getTopForLineNumber`.
-	const outline = createDocumentOutline();
+	const outline = createDocumentOutline(() => tabManager.activeTab?.path);
 	let headingDecorations: Monaco.editor.IEditorDecorationsCollection | null = null;
 	let editorFontChange = $state(0);
 

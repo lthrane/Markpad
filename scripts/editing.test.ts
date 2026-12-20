@@ -1624,7 +1624,7 @@ describe('heading link completion', () => {
 		const { headingAnchors } = createDocumentOutline();
 		const one = outlineModel('# A\n');
 		assert.deepEqual(await headingAnchors(one.model), ANCHORS);
-		assert.deepEqual(calls, [['markdown_outline', { markdown: '# A\n', frontMatterLines: 0 }]]);
+		assert.deepEqual(calls, [['markdown_outline', { markdown: '# A\n', frontMatterLines: 0, documentPath: null }]]);
 		// Completion fires per keystroke while the dropdown is open; the headings
 		// cannot have moved between two keystrokes of one edit.
 		await headingAnchors(one.model);
@@ -1650,6 +1650,27 @@ describe('heading link completion', () => {
 		const { model } = outlineModel('# A\n');
 		await Promise.all([headingAnchors(model), documentOutline(model)]);
 		assert.equal(calls.length, 1, `one version, ${calls.length} calls: ${calls.join(', ')}`);
+	});
+
+	// Whether a bare `[[Note]]` in a heading is a link depends on the folder the
+	// document is in, so Rust is told the path, and a Save As to another folder
+	// is a new answer even when the buffer did not change.
+	test('the outline is asked for with the document\'s path, and re-asked when it changes', async (t) => {
+		const sent: unknown[] = [];
+		stubTauriInvoke(t, async (_command, args) => {
+			sent.push((args as { documentPath: unknown }).documentPath);
+			return { anchors: [], folds: [] };
+		});
+		let path: string | undefined = '/notes/a.md';
+		const { documentOutline } = createDocumentOutline(() => path);
+		const { model } = outlineModel('# A [[B]]\n');
+		await documentOutline(model);
+		await documentOutline(model);
+		path = '/elsewhere/a.md';
+		await documentOutline(model);
+		path = undefined;
+		await documentOutline(model);
+		assert.deepEqual(sent, ['/notes/a.md', '/elsewhere/a.md', null]);
 	});
 });
 
@@ -2127,9 +2148,26 @@ Body starts here.
 		await provider.provideDocumentSemanticTokens(model as never);
 
 		assert.deepEqual(sent, [
-			['markdown_outline', { markdown: text, frontMatterLines: 4 }],
-			['markdown_semantic_spans', { content: text, frontMatterLines: 4 }],
+			['markdown_outline', { markdown: text, frontMatterLines: 4, documentPath: null }],
+			['markdown_semantic_spans', { content: text, frontMatterLines: 4, documentPath: null }],
 		]);
+	});
+
+	test('the colouring is asked for with the document\'s path, and re-asked when it changes', async (t) => {
+		const text = '[[Notes]]\n';
+		const model = { uri: 'file:///a.md', getVersionId: () => 1, getValue: () => text };
+		const sent: unknown[] = [];
+		stubTauriInvoke(t, async (_command, args) => {
+			sent.push((args as { documentPath: unknown }).documentPath);
+			return [];
+		});
+		let path: string | null = '/notes/a.md';
+		const { provider } = createMarkdownSemanticTokensProvider({} as never, () => path);
+		await provider.provideDocumentSemanticTokens(model as never);
+		await provider.provideDocumentSemanticTokens(model as never);
+		path = null;
+		await provider.provideDocumentSemanticTokens(model as never);
+		assert.deepEqual(sent, ['/notes/a.md', null]);
 	});
 });
 
@@ -2141,19 +2179,22 @@ Body starts here.
 // other half of this contract in src-tauri/src/lib.rs (`copy_reference_output_
 // becomes_a_real_link` and friends); if either half moves, the other fails.
 //
-// Scope: only the heading-bearing forms (`[[#h]]`, `[[file#h]]`, and their
-// `|alias` variants) are rewritten. Obsidian's bare note link `[[Notes]]` is
-// a separate feature, not this defect, and is left literal.
+// Scope: the heading-bearing forms (`[[#h]]`, `[[file#h]]`, and their
+// `|alias` variants) are always rewritten; Obsidian's bare note link
+// `[[Notes]]` only when `Notes.md` is beside the document (`NoteExists` in
+// src-tauri/src/markdown.rs), so a citation like `[[1]]` stays literal.
 //
-// Not covered here: whether the file exists, and the actual tab-opening (that
+// Not covered here: the existence check (Rust's tests), and the actual tab-opening (that
 // runs inside MarkdownViewer.svelte and needs a live webview). These tests
 // only prove the href is recognized as a local markdown target and decodes
 // back to the path and anchor the document asked for.
 describe('wikilink file targets', () => {
-	// href values as produced by process_wikilinks() in src-tauri/src/lib.rs.
-	// Only the heading-bearing forms appear: a wikilink with no `#` is
-	// deliberately left as literal text and never reaches the frontend at all.
+	// href values as produced by process_wikilinks() in src-tauri/src/markdown.rs.
+	// The bare forms are emitted only for a note that exists.
 	const cases: { wikilink: string; href: string; path: string; hash: string }[] = [
+		{ wikilink: '[[Notes]]', href: 'Notes.md', path: 'Notes.md', hash: '' },
+		{ wikilink: '[[Caddy – Claude Handoff]]', href: 'Caddy%20–%20Claude%20Handoff.md', path: 'Caddy – Claude Handoff.md', hash: '' },
+		{ wikilink: '[[docs/Guide|Guide]]', href: 'docs/Guide.md', path: 'docs/Guide.md', hash: '' },
 		{ wikilink: '[[Notes#Setup]]', href: 'Notes.md#setup', path: 'Notes.md', hash: 'setup' },
 		{ wikilink: '[[docs/Guide#Setup]]', href: 'docs/Guide.md#setup', path: 'docs/Guide.md', hash: 'setup' },
 		{ wikilink: '[[docs/Guide#1. 概述|Overview]]', href: 'docs/Guide.md#1-概述', path: 'docs/Guide.md', hash: '1-概述' },

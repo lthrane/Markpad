@@ -26,17 +26,45 @@ use std::sync::LazyLock;
 /// also leaves the later, well-formed embed free to render.
 static INTERNAL_EMBED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[\[(.*?)\]\]").expect("valid regex literal"));
-/// `[[target]]` / `[[target|alias]]` where the target names a heading — either
-/// in this document (`#Setup`) or in another file (`Notes#Setup`). The `#` is
-/// required: a wikilink without one is a bare note link, which Markpad has
-/// never resolved and which this pattern deliberately does not claim (see the
-/// `wikilinks_without_a_heading_are_deliberately_left_literal` test). The `#`
-/// here is only a cheap prefilter — it can also fall in the alias half, so
-/// `process_wikilinks` re-checks that the target half really has one.
-/// The inner text stops at the first `]`, as the narrower `[[#…]]` pattern
-/// this replaced also did.
+/// `[[target]]` / `[[target|alias]]`. The target names a heading — in this
+/// document (`#Setup`) or in another file (`Notes#Setup`) — or, with no `#`,
+/// a note (`[[Notes]]`). This pattern only finds candidates: `wikilink_parts`
+/// decides which become links, and a bare note link becomes one only when the
+/// note exists (see [`NoteExists`]), so a bracketed citation (`[[1]]`) stays
+/// text. The inner text stops at the first `]`, as the narrower `[[#…]]`
+/// pattern this replaced also did.
 static WIKILINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[\[([^\]]*#[^\]]*)\]\]").expect("valid regex literal"));
+    LazyLock::new(|| Regex::new(r"\[\[([^\]]*)\]\]").expect("valid regex literal"));
+
+/// Whether a note exists, given its path relative to the open document's
+/// folder as a bare wikilink names it (`Notes.md` for `[[Notes]]`).
+///
+/// A bare `[[Notes]]` is claimed only when this says yes. The markup alone
+/// cannot tell a note link from bracketed citation numbering (`[[1]]`) or a
+/// CommonMark reference link (`[[foo]]` with a `[foo]: url` definition), and
+/// a document that names a note that is not there loses nothing by leaving it
+/// as text. Heading links (`[[Notes#Setup]]`) are not asked: the `#` already
+/// says what they are.
+///
+/// Passed in rather than looked up here so that this module still never
+/// touches the filesystem on its own: the commands build one from the
+/// document's path ([`note_exists_beside`]), and tests from a list.
+pub(crate) type NoteExists<'a> = &'a dyn Fn(&str) -> bool;
+
+/// The [`NoteExists`] for a document with no folder — an unsaved buffer — or a
+/// caller with no document: no note exists, so every bare `[[…]]` stays text.
+#[cfg(test)]
+pub(crate) fn no_notes(_: &str) -> bool {
+    false
+}
+
+/// The [`NoteExists`] for the document at `document_path`: a note exists when
+/// it is a file in that document's folder (or under it, for `[[sub/Notes]]`).
+/// `None` (an unsaved buffer) and a path with no folder are [`no_notes`].
+pub(crate) fn note_exists_beside(document_path: Option<&str>) -> impl Fn(&str) -> bool + '_ {
+    let folder = document_path.and_then(|path| Path::new(path).parent());
+    move |note: &str| folder.is_some_and(|folder| folder.join(note).is_file())
+}
 /// ` ^block-id` at the end of a line. The leading whitespace is captured
 /// because Obsidian also accepts a block id alone on the line after the block
 /// it names, and `\s+` then spans the newline: the replacement has to put that
@@ -259,6 +287,13 @@ fn encode_link_destination(path: &str) -> String {
 /// plain `[text](../other.md)` link already gets — and `.md` is appended when
 /// the target carries no extension of its own.
 fn wikilink_file_destination(path: &str) -> Option<String> {
+    wikilink_file_path(path).map(|path| encode_link_destination(&path))
+}
+
+/// The file the file half of a wikilink names, relative to the current
+/// document and not yet encoded: what [`NoteExists`] is asked about, and what
+/// `wikilink_file_destination` encodes. `None` as there.
+fn wikilink_file_path(path: &str) -> Option<String> {
     let path = path.trim();
     if path.is_empty() || path.ends_with('/') || path.ends_with('\\') {
         return None;
@@ -267,8 +302,8 @@ fn wikilink_file_destination(path: &str) -> Option<String> {
         Some(extension) => MARKDOWN_LINK_EXTENSIONS
             .iter()
             .any(|known| extension.eq_ignore_ascii_case(known))
-            .then(|| encode_link_destination(path)),
-        None => Some(format!("{}.md", encode_link_destination(path))),
+            .then(|| path.to_string()),
+        None => Some(format!("{path}.md")),
     }
 }
 
@@ -600,7 +635,8 @@ fn process_internal_embeds(content: &str) -> Cow<'_, str> {
 /// A `WIKILINK_RE` match that `process_wikilinks` turns into a link.
 pub(crate) struct WikilinkParts<'a> {
     path: &'a str,
-    heading: &'a str,
+    /// `None` for a bare note link (`[[Notes]]`).
+    heading: Option<&'a str>,
     alias: Option<&'a str>,
     /// `None` for a heading in this document (`[[#Setup]]`).
     destination: Option<String>,
@@ -609,7 +645,11 @@ pub(crate) struct WikilinkParts<'a> {
 /// Whether a `WIKILINK_RE` match in `source` becomes a link, and its parts if
 /// it does. The renderer rewrites by this and the editor colours by it, so
 /// the two cannot disagree about what is a wikilink.
-pub(crate) fn wikilink_parts<'a>(source: &str, caps: &Captures<'a>) -> Option<WikilinkParts<'a>> {
+pub(crate) fn wikilink_parts<'a>(
+    source: &str,
+    caps: &Captures<'a>,
+    note_exists: NoteExists,
+) -> Option<WikilinkParts<'a>> {
     let full = caps.get(0)?;
     // The pattern is line-agnostic, but neither a heading id nor a
     // filename contains a newline, so a target spanning lines can
@@ -639,10 +679,24 @@ pub(crate) fn wikilink_parts<'a>(source: &str, caps: &Captures<'a>) -> Option<Wi
         None => (inner, None),
     };
     let alias = alias.filter(|a| !a.trim().is_empty());
-    // The `#` the pattern matched may have been in the alias half
-    // ("[[Notes|see #1]]"), which is a bare note link, not a heading
-    // link. Only a `#` in the target counts.
-    let (path, heading) = target.split_once('#')?;
+    // Only a `#` in the target makes a heading link: "[[Notes|see #1]]" is a
+    // bare note link with an alias.
+    let Some((path, heading)) = target.split_once('#') else {
+        // A bare note link: only to a note that is there (see `NoteExists`),
+        // and never over a reference definition of the same label, which
+        // makes "[[foo]]" the CommonMark link "[foo]" in brackets.
+        let path = target.trim();
+        let file = wikilink_file_path(path)?;
+        if defines_reference(source, inner) || !note_exists(&file) {
+            return None;
+        }
+        return Some(WikilinkParts {
+            path,
+            heading: None,
+            alias,
+            destination: Some(encode_link_destination(&file)),
+        });
+    };
     let (path, heading) = (path.trim(), heading.trim());
     if heading.is_empty() {
         return None;
@@ -654,22 +708,37 @@ pub(crate) fn wikilink_parts<'a>(source: &str, caps: &Captures<'a>) -> Option<Wi
     };
     Some(WikilinkParts {
         path,
-        heading,
+        heading: Some(heading),
         alias,
         destination,
     })
 }
 
-/// Byte ranges, outside code, of the `![[embed]]`s and `[[…#heading]]` links
+/// Whether `source` has a link reference definition (`[label]: url`) for
+/// `label`, matched as CommonMark matches labels: case-insensitively, with
+/// runs of whitespace as one space.
+fn defines_reference(source: &str, label: &str) -> bool {
+    let words: Vec<String> = label.split_whitespace().map(regex::escape).collect();
+    if words.is_empty() {
+        return false;
+    }
+    let pattern = format!(r"(?mi)^ {{0,3}}\[\s*{}\s*\]:", words.join(r"\s+"));
+    Regex::new(&pattern).is_ok_and(|definition| definition.is_match(source))
+}
+
+/// Byte ranges, outside code, of the `![[embed]]`s and `[[…]]` links
 /// `convert_markdown` rewrites, each with the length of its opening marker.
-pub(crate) fn wikilink_ranges(content: &str) -> Vec<(usize, usize, usize)> {
+pub(crate) fn wikilink_ranges(
+    content: &str,
+    note_exists: NoteExists,
+) -> Vec<(usize, usize, usize)> {
     let regions = code_region_ranges(content);
     let embeds = INTERNAL_EMBED_RE
         .find_iter(content)
         .map(|m| (m.start(), m.end(), 3));
     let links = WIKILINK_RE
         .captures_iter(content)
-        .filter(|caps| wikilink_parts(content, caps).is_some())
+        .filter(|caps| wikilink_parts(content, caps, note_exists).is_some())
         .map(|caps| (caps.get(0).unwrap().start(), caps.get(0).unwrap().end(), 2));
     embeds
         .chain(links)
@@ -677,7 +746,7 @@ pub(crate) fn wikilink_ranges(content: &str) -> Vec<(usize, usize, usize)> {
         .collect()
 }
 
-fn process_wikilinks<'a>(content: &'a str) -> Cow<'a, str> {
+fn process_wikilinks<'a>(content: &'a str, note_exists: NoteExists) -> Cow<'a, str> {
     let mut processed = Cow::Borrowed(content);
 
     // 1. Process [[#heading]], [[file#heading]] and the |alias form of each.
@@ -687,12 +756,11 @@ fn process_wikilinks<'a>(content: &'a str) -> Cow<'a, str> {
     //    the file form is what Markpad's own "Copy Reference" menu item puts
     //    on the clipboard — it used to paste back in as dead literal text.
     //
-    //    Obsidian's bare note link "[[Notes]]" is NOT handled: it is a
-    //    separate feature rather than part of this defect, and claiming every
+    //    Obsidian's bare note link "[[Notes]]" (and "[[Notes|alias]]") is
+    //    handled only when the note exists (`NoteExists`): claiming every
     //    "[[…]]" would capture bracketed citation numbering ("[[1]]") and
     //    pre-empt CommonMark reference links ("[[foo]]" with a "[foo]: url"
-    //    definition). Every Copy Reference call site emits a "#", so requiring
-    //    one fixes the defect completely without touching either.
+    //    definition).
     if WIKILINK_RE.is_match(&processed) {
         let source: &str = &processed;
         let replaced = replace_outside_code(source, &WIKILINK_RE, |caps| {
@@ -702,9 +770,15 @@ fn process_wikilinks<'a>(content: &'a str) -> Cow<'a, str> {
                 heading,
                 alias,
                 destination,
-            }) = wikilink_parts(source, caps)
+            }) = wikilink_parts(source, caps, note_exists)
             else {
                 return literal();
+            };
+            let Some(heading) = heading else {
+                // A note: [[Notes]] / [[Notes|alias]]. Obsidian shows the
+                // note's name, as written, for an un-aliased one.
+                let destination = destination.expect("a bare note link always has a file");
+                return format!("[{}]({destination})", alias.unwrap_or(path));
             };
             let anchor = heading_anchor_id(heading);
 
@@ -1499,7 +1573,11 @@ fn escape_html_text(text: &str) -> String {
 ///
 /// `split_blocks`: write [`BLOCK_SEPARATOR`] between top-level blocks, so the
 /// preview can diff, process and sanitize block by block.
-pub(crate) fn convert_markdown_with(content: &str, split_blocks: bool) -> String {
+pub(crate) fn convert_markdown_with(
+    content: &str,
+    split_blocks: bool,
+    note_exists: NoteExists,
+) -> String {
     // The buffer this command was called with, captured before anything runs
     // and never rebound. What `annotate_task_checkboxes` is handed at the end
     // has to be this rather than the parameter name: a new step written as a
@@ -1510,7 +1588,7 @@ pub(crate) fn convert_markdown_with(content: &str, split_blocks: bool) -> String
 
     let processed_autolinks = process_parenthesized_autolinks(content);
     let processed_embeds = process_internal_embeds(&processed_autolinks);
-    let processed_links = process_wikilinks(&processed_embeds);
+    let processed_links = process_wikilinks(&processed_embeds, note_exists);
     let masked_math = mask_math_spans(&processed_links);
 
     let options = markdown_options();
@@ -1580,7 +1658,7 @@ fn renumber_heading_ids(html: &str, anchors: Vec<HeadingAnchor>) -> String {
 /// The document as one string, the form the export and the tests read.
 #[cfg(test)]
 pub(crate) fn convert_markdown(content: &str) -> String {
-    convert_markdown_with(content, false)
+    convert_markdown_with(content, false, &no_notes)
 }
 
 // `hardbreaks` renders a soft break as the same `<br>` as a hard one. The class
@@ -1808,11 +1886,15 @@ pub(crate) fn build_markdown_preview(
 /// The preprocessing the renderer runs before comrak, for a caller that reads
 /// line numbers off the parse. Every step is line-preserving, so sourcepos
 /// still addresses the caller's buffer.
-fn preprocess_for_positions(markdown: &str, front_matter_lines: usize) -> MaskedMath {
+fn preprocess_for_positions(
+    markdown: &str,
+    front_matter_lines: usize,
+    note_exists: NoteExists,
+) -> MaskedMath {
     let markdown = blank_front_matter(markdown, front_matter_lines);
     let autolinks = process_parenthesized_autolinks(&markdown);
     let embeds = process_internal_embeds(&autolinks);
-    let preprocessed = process_wikilinks(&embeds);
+    let preprocessed = process_wikilinks(&embeds, note_exists);
     mask_math_spans(&preprocessed)
 }
 
@@ -1851,8 +1933,12 @@ pub(crate) struct Outline {
     folds: Vec<FoldRange>,
 }
 
-pub(crate) fn outline(markdown: &str, front_matter_lines: usize) -> Outline {
-    let masked = preprocess_for_positions(markdown, front_matter_lines);
+pub(crate) fn outline(
+    markdown: &str,
+    front_matter_lines: usize,
+    note_exists: NoteExists,
+) -> Outline {
+    let masked = preprocess_for_positions(markdown, front_matter_lines, note_exists);
     let arena = Arena::new();
     let root = parse_document(&arena, &masked.text, &markdown_options());
     Outline {
@@ -2220,7 +2306,7 @@ pub(crate) mod tests {
     fn wikilinks_and_inline_footnotes_in_code_spans_stay_literal() {
         let input = "`[[#heading]]` and `^[not a footnote]` but [[#real|jump]]\n";
 
-        let out = process_wikilinks(input);
+        let out = process_wikilinks(input, &no_notes);
         assert!(out.contains("`[[#heading]]`"), "got: {out}");
         assert!(out.contains("[jump](#real)"), "got: {out}");
 
@@ -2274,7 +2360,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_inline_span_before_a_fence_does_not_expose_the_fence_to_wikilinks() {
-        let out = process_wikilinks(FENCE_AFTER_INLINE_CODE);
+        let out = process_wikilinks(FENCE_AFTER_INLINE_CODE, &no_notes);
         for marker in ["[[wikilink]]", "==highlight==", "^[footnote]"] {
             assert!(
                 out.contains(marker),
@@ -2807,7 +2893,7 @@ pub(crate) mod tests {
         // The wikilink half is still this crate's, and is still asserted on the
         // rewriter. The highlight half is comrak's, so it is asserted on the
         // rendered document.
-        assert!(process_wikilinks(input).contains("(#some-heading)"));
+        assert!(process_wikilinks(input, &no_notes).contains("(#some-heading)"));
         let out = convert_markdown(input);
         assert!(out.contains(">important</mark>"), "got: {out}");
         assert!(out.contains(">run()</code>"), "got: {out}");
@@ -2931,7 +3017,7 @@ pub(crate) mod tests {
             "```\n",
         );
 
-        let anchors = outline(markdown, 0).anchors;
+        let anchors = outline(markdown, 0, &no_notes).anchors;
         let texts: Vec<&str> = anchors.iter().map(|a| a.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -2994,7 +3080,7 @@ pub(crate) mod tests {
             "|---|---|\n",       // 15
             "| 1 | 2 |\n",       // 16
         );
-        let ranges: Vec<(u32, u32)> = outline(markdown, 0)
+        let ranges: Vec<(u32, u32)> = outline(markdown, 0, &no_notes)
             .folds
             .iter()
             .map(|r| (r.start, r.end))
@@ -3019,13 +3105,13 @@ pub(crate) mod tests {
             "> quote\n",      // 8
             "> more\n",       // 9
         );
-        let anchors: Vec<(u32, String)> = outline(markdown, 4)
+        let anchors: Vec<(u32, String)> = outline(markdown, 4, &no_notes)
             .anchors
             .into_iter()
             .map(|a| (a.line, a.text))
             .collect();
         assert_eq!(anchors, vec![(6, "Intro".to_owned())]);
-        let ranges: Vec<(u32, u32)> = outline(markdown, 4)
+        let ranges: Vec<(u32, u32)> = outline(markdown, 4, &no_notes)
             .folds
             .iter()
             .map(|r| (r.start, r.end))
@@ -3035,7 +3121,7 @@ pub(crate) mod tests {
         // Told there is none, it is markdown: a document that opens with a
         // thematic break keeps its heading, as it does in the preview.
         let rule = "---\n\n# Title\n\nSome intro text.\n\n---\n\n## Part 2\n";
-        let anchors: Vec<(u32, String)> = outline(rule, 0)
+        let anchors: Vec<(u32, String)> = outline(rule, 0, &no_notes)
             .anchors
             .into_iter()
             .map(|a| (a.line, a.text))
@@ -3052,7 +3138,11 @@ pub(crate) mod tests {
     fn blank_front_matter_empties_the_first_lines_and_keeps_their_endings() {
         let crlf = "\u{feff}--- \r\ntitle: Hello\r\n  ---\r\n# Top\r\n";
         assert_eq!(blank_front_matter(crlf, 3), "\r\n\r\n\r\n# Top\r\n");
-        let lines: Vec<u32> = outline(crlf, 3).anchors.iter().map(|a| a.line).collect();
+        let lines: Vec<u32> = outline(crlf, 3, &no_notes)
+            .anchors
+            .iter()
+            .map(|a| a.line)
+            .collect();
         assert_eq!(lines, vec![4]);
 
         assert!(matches!(
@@ -3109,7 +3199,7 @@ pub(crate) mod tests {
                 .and_then(|rest| rest.split('"').next())
                 .unwrap_or_default()
                 .to_owned();
-            let ours = outline(markdown, 0)
+            let ours = outline(markdown, 0, &no_notes)
                 .anchors
                 .first()
                 .map(|anchor| anchor.slug.clone())
@@ -3158,7 +3248,7 @@ pub(crate) mod tests {
             ],
         );
         assert_eq!(hrefs, ids[..5], "each heading's link points at its own id");
-        let slugs: Vec<String> = outline(markdown, 0)
+        let slugs: Vec<String> = outline(markdown, 0, &no_notes)
             .anchors
             .into_iter()
             .map(|anchor| anchor.slug)
@@ -3177,7 +3267,7 @@ pub(crate) mod tests {
                 .skip(1)
                 .map(|rest| rest.split('"').next().unwrap_or_default().to_owned())
                 .collect();
-            let slugs: Vec<String> = outline(markdown, 0)
+            let slugs: Vec<String> = outline(markdown, 0, &no_notes)
                 .anchors
                 .into_iter()
                 .map(|anchor| anchor.slug)
@@ -3337,7 +3427,7 @@ pub(crate) mod tests {
         // so the link resolved to nothing.
         assert_eq!(heading_anchor_id("1. 概述"), "1-概述");
 
-        let out = process_wikilinks("[[#1. 概述|Overview]]\n");
+        let out = process_wikilinks("[[#1. 概述|Overview]]\n", &no_notes);
         assert!(out.contains("[Overview](#1-概述)"), "got: {out}");
     }
 
@@ -3346,7 +3436,7 @@ pub(crate) mod tests {
         // A heading id can never contain a newline, so such a target cannot
         // resolve; rewriting it would also collapse two source lines into one
         // and shift every task checkbox below it.
-        let out = process_wikilinks("[[#first\nsecond|alias]]\n");
+        let out = process_wikilinks("[[#first\nsecond|alias]]\n", &no_notes);
         assert!(out.contains("[[#first\nsecond|alias]]"), "got: {out}");
     }
 
@@ -3375,7 +3465,7 @@ pub(crate) mod tests {
         // menu item writes to the clipboard (MarkdownViewer.svelte); it used
         // to render as literal text because the pattern required `#` to
         // follow `[[` immediately.
-        let out = process_wikilinks("[[Notes#Setup]]\n");
+        let out = process_wikilinks("[[Notes#Setup]]\n", &no_notes);
         assert!(
             out.contains("[Notes > Setup](Notes.md#setup)"),
             "got: {out}"
@@ -3388,51 +3478,160 @@ pub(crate) mod tests {
         // markdown extension, so a note name written without one — the way
         // Copy Reference writes it — has to gain one here or the click falls
         // through to the external-URL opener.
-        let out = process_wikilinks("[[docs/Guide#Setup]]\n");
+        let out = process_wikilinks("[[docs/Guide#Setup]]\n", &no_notes);
         assert!(out.contains("(docs/Guide.md#setup)"), "got: {out}");
     }
 
     #[test]
     fn file_wikilink_keeps_an_extension_it_was_already_given() {
-        let out = process_wikilinks("[[Notes.md#Setup]]\n");
+        let out = process_wikilinks("[[Notes.md#Setup]]\n", &no_notes);
         assert!(out.contains("(Notes.md#setup)"), "got: {out}");
         assert!(!out.contains("Notes.md.md"), "got: {out}");
 
-        let txt = process_wikilinks("[[log.txt#Errors]]\n");
+        let txt = process_wikilinks("[[log.txt#Errors]]\n", &no_notes);
         assert!(txt.contains("(log.txt#errors)"), "got: {txt}");
         assert!(!txt.contains("log.txt.md"), "got: {txt}");
     }
 
     #[test]
-    fn wikilinks_without_a_heading_are_deliberately_left_literal() {
-        // Obsidian's bare note link "[[Notes]]" is out of scope: this change
-        // fixes Copy Reference, whose every call site emits a "#". Claiming
-        // every "[[…]]" would also swallow bracketed citation numbering and
-        // pre-empt CommonMark reference links, neither of which is a wikilink.
-        // See the PR description.
+    fn bare_wikilinks_stay_literal_when_the_note_is_not_there() {
+        // A bare "[[…]]" is a note link only when the note exists. Without
+        // one it is left alone: bracketed citation numbering and CommonMark
+        // reference links use the same brackets and are not wikilinks.
         for input in [
             "[[Notes]]\n",
             "[[1]] Author, Title.\n",
             "[[TODO]] revisit this.\n",
             "[[foo]] and [[foo|bar]]\n",
             "[[docs/Guide|Guide]]\n",
+            "[[Notes|see #1]]\n",
         ] {
-            assert_eq!(process_wikilinks(input), input, "should be literal");
+            assert_eq!(
+                process_wikilinks(input, &no_notes),
+                input,
+                "should be literal"
+            );
         }
+    }
 
-        // A "#" in the alias half does not make it a heading link either.
-        let aliased = "[[Notes|see #1]]\n";
-        assert_eq!(process_wikilinks(aliased), aliased);
+    /// A lookup that knows exactly these notes, as [`NoteExists`] is asked.
+    fn notes<'a>(names: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+        move |note| names.contains(&note)
+    }
 
-        // A reference definition must keep resolving the CommonMark way.
-        let html = convert_markdown("[[foo]] here.\n\n[foo]: https://example.com\n");
-        assert!(html.contains("href=\"https://example.com\""), "got: {html}");
-        assert!(!html.contains("foo.md"), "got: {html}");
+    #[test]
+    fn a_bare_wikilink_links_to_a_note_that_is_there() {
+        let there = notes(&["Notes.md", "docs/Guide.md", "Caddy – Claude Handoff.md"]);
+        assert_eq!(
+            process_wikilinks("[[Notes]]\n", &there),
+            "[Notes](Notes.md)\n"
+        );
+        assert_eq!(
+            process_wikilinks("[[docs/Guide|Guide]]\n", &there),
+            "[Guide](docs/Guide.md)\n"
+        );
+        // Obsidian names notes with spaces and dashes; the destination is
+        // encoded as a heading link's is.
+        assert_eq!(
+            process_wikilinks("See [[Caddy – Claude Handoff]].\n", &there),
+            "See [Caddy – Claude Handoff](Caddy%20–%20Claude%20Handoff.md).\n"
+        );
+        // A "#" in the alias half is part of the alias, not a heading.
+        assert_eq!(
+            process_wikilinks("[[Notes|see #1]]\n", &there),
+            "[see #1](Notes.md)\n"
+        );
+        // Missing notes beside existing ones keep their text.
+        assert_eq!(
+            process_wikilinks("[[Notes]] and [[1]]\n", &there),
+            "[Notes](Notes.md) and [[1]]\n"
+        );
+    }
+
+    #[test]
+    fn a_bare_wikilink_asks_about_the_file_it_would_open() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let record = |note: &str| {
+            asked.borrow_mut().push(note.to_string());
+            false
+        };
+        process_wikilinks(
+            "[[Notes]] [[docs/Guide|G]] [[log.txt]] [[img.png]] [[ ]]\n",
+            &record,
+        );
+        // `.md` is added only when there is no extension; a file the viewer
+        // cannot open (`img.png`) and an empty target are never asked about.
+        assert_eq!(*asked.borrow(), ["Notes.md", "docs/Guide.md", "log.txt"]);
+    }
+
+    #[test]
+    fn a_reference_definition_wins_over_a_note_of_the_same_name() {
+        // "[[foo]]" with "[foo]: url" is the CommonMark link "[foo]" in
+        // brackets, even when foo.md exists. Labels match case-insensitively
+        // and with whitespace collapsed, as CommonMark matches them.
+        let every_note = |_: &str| true;
+        for (input, url) in [
+            (
+                "[[foo]] here.\n\n[foo]: https://example.com\n",
+                "https://example.com",
+            ),
+            (
+                "[[Foo  Bar]] here.\n\n[foo bar]: https://example.org\n",
+                "https://example.org",
+            ),
+        ] {
+            let html = convert_markdown_with(input, false, &every_note);
+            assert!(html.contains(&format!("href=\"{url}\"")), "got: {html}");
+            assert!(!html.contains(".md"), "got: {html}");
+        }
+        // Without the definition the same text is a note link.
+        let html = convert_markdown_with("[[foo]] here.\n", false, &every_note);
+        assert!(html.contains("href=\"foo.md\""), "got: {html}");
+    }
+
+    #[test]
+    fn bare_wikilinks_in_code_embeds_and_before_a_paren_stay_literal() {
+        let every_note = |_: &str| true;
+        for input in [
+            "`[[Notes]]`\n",
+            "```\n[[Notes]]\n```\n",
+            "[[Notes]](https://example.com)\n",
+        ] {
+            assert_eq!(
+                process_wikilinks(input, &every_note),
+                input,
+                "should be literal"
+            );
+        }
+        // An embed is never a link, whatever exists.
+        let html = convert_markdown_with("![[Notes]]\n", false, &every_note);
+        assert!(!html.contains("href=\"Notes.md\""), "got: {html}");
+    }
+
+    #[test]
+    fn a_note_exists_beside_the_document_when_its_file_is_in_the_same_folder() {
+        let folder = std::env::temp_dir().join(format!("markpad-notes-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("docs").join("Sub.md")).unwrap();
+        std::fs::write(folder.join("Notes.md"), "").unwrap();
+        std::fs::write(folder.join("docs").join("Guide.md"), "").unwrap();
+        let document = folder.join("Readme.md");
+        let document = document.to_str().unwrap();
+
+        let beside = note_exists_beside(Some(document));
+        assert!(beside("Notes.md"));
+        assert!(beside("docs/Guide.md"));
+        assert!(!beside("Missing.md"));
+        // A folder is not a note.
+        assert!(!beside("docs/Sub.md"));
+        // An unsaved buffer has no folder to look in.
+        assert!(!note_exists_beside(None)("Notes.md"));
+
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
     fn file_wikilink_alias_and_subfolder_and_punctuated_heading() {
-        let out = process_wikilinks("[[docs/Guide#1. 概述|Overview]]\n");
+        let out = process_wikilinks("[[docs/Guide#1. 概述|Overview]]\n", &no_notes);
         assert!(
             out.contains("[Overview](docs/Guide.md#1-概述)"),
             "got: {out}"
@@ -3444,7 +3643,7 @@ pub(crate) mod tests {
         // A space would end the destination and the rest would be read as a
         // title; parentheses would close it early. decodeLinkPath() on the
         // frontend undoes all of this.
-        let out = process_wikilinks("[[My Notes (v2)#Setup]]\n");
+        let out = process_wikilinks("[[My Notes (v2)#Setup]]\n", &no_notes);
         assert!(
             out.contains("(My%20Notes%20%28v2%29.md#setup)"),
             "got: {out}"
@@ -3478,7 +3677,7 @@ pub(crate) mod tests {
     fn file_wikilink_block_reference_targets_the_block_id_anchor() {
         // `^abc123` at the end of a line becomes <a id="abc123">, and comrak's
         // anchorizer drops the caret, so both sides agree on "abc123".
-        let out = process_wikilinks("[[Notes#^abc123]]\n");
+        let out = process_wikilinks("[[Notes#^abc123]]\n", &no_notes);
         assert!(out.contains("(Notes.md#abc123)"), "got: {out}");
     }
 
@@ -3488,27 +3687,27 @@ pub(crate) mod tests {
         // so the click would reach openUrl() with a relative path resolved
         // against the webview origin. Leaving it as text is the honest result.
         for input in ["[[report.pdf#Intro]]\n", "[[diagram.svg#part]]\n"] {
-            let out = process_wikilinks(input);
+            let out = process_wikilinks(input, &no_notes);
             assert_eq!(out, input, "got: {out}");
         }
     }
 
     #[test]
     fn same_document_wikilinks_are_unchanged_by_the_file_form() {
-        let out = process_wikilinks("[[#Some Heading|jump]]\n");
+        let out = process_wikilinks("[[#Some Heading|jump]]\n", &no_notes);
         assert!(out.contains("[jump](#some-heading)"), "got: {out}");
 
-        let bare = process_wikilinks("[[#Setup]]\n");
+        let bare = process_wikilinks("[[#Setup]]\n", &no_notes);
         assert!(bare.contains("[Setup](#setup)"), "got: {bare}");
     }
 
     #[test]
     fn file_wikilinks_in_code_spans_and_fences_stay_literal() {
-        let span = process_wikilinks("`[[Notes#Setup]]` but [[Notes#Setup]]\n");
+        let span = process_wikilinks("`[[Notes#Setup]]` but [[Notes#Setup]]\n", &no_notes);
         assert!(span.contains("`[[Notes#Setup]]`"), "got: {span}");
         assert!(span.contains("(Notes.md#setup)"), "got: {span}");
 
-        let fence = process_wikilinks("```\n[[Notes#Setup]]\n```\n");
+        let fence = process_wikilinks("```\n[[Notes#Setup]]\n```\n", &no_notes);
         assert!(fence.contains("```\n[[Notes#Setup]]\n```"), "got: {fence}");
     }
 
@@ -3516,7 +3715,7 @@ pub(crate) mod tests {
     fn embeds_are_not_also_treated_as_file_wikilinks() {
         // process_internal_embeds runs first and consumes `![[…]]`; the guard
         // matters for the standalone call and for an embed it declined.
-        let out = process_wikilinks("![[photo.png]]\n");
+        let out = process_wikilinks("![[photo.png]]\n", &no_notes);
         assert!(out.contains("![[photo.png]]"), "got: {out}");
 
         let html = convert_markdown("![[photo.png]]\n");
@@ -3535,7 +3734,11 @@ pub(crate) mod tests {
             "See [[1#x]](https://example.com) for details.\n",
             "[[Notes#Setup]](https://example.com)\n",
         ] {
-            assert_eq!(process_wikilinks(input), input, "should be literal");
+            assert_eq!(
+                process_wikilinks(input, &no_notes),
+                input,
+                "should be literal"
+            );
             let html = convert_markdown(input);
             assert!(html.contains("href=\"https://example.com\""), "got: {html}");
         }
@@ -3595,7 +3798,7 @@ pub(crate) mod tests {
             ),
             (
                 "process_wikilinks",
-                (|s| process_wikilinks(s).into_owned()) as LineTransform,
+                (|s| process_wikilinks(s, &no_notes).into_owned()) as LineTransform,
             ),
             (
                 "mask_math_spans",
@@ -3694,7 +3897,7 @@ pub(crate) mod tests {
         let pipeline: LineTransform = |content| {
             let autolinks = process_parenthesized_autolinks(content);
             let embeds = process_internal_embeds(&autolinks);
-            let links = process_wikilinks(&embeds);
+            let links = process_wikilinks(&embeds, &no_notes);
             mask_math_spans(&links).text
         };
         for input in LINE_CONTRACT_CORPUS {
@@ -3713,12 +3916,12 @@ pub(crate) mod tests {
     fn convert_markdown_body() -> String {
         let source = include_str!("markdown.rs").replace("\r\n", "\n");
         let needle = format!(
-            "\npub(crate) fn {}(content: &str, split_blocks: bool) -> String {{",
+            "\npub(crate) fn {}(\n    content: &str,\n    split_blocks: bool,\n    note_exists: NoteExists,\n) -> String {{",
             "convert_markdown_with"
         );
-        let start = source
-            .find(&needle)
-            .expect("convert_markdown_with must keep its `(&str, bool) -> String` signature");
+        let start = source.find(&needle).expect(
+            "convert_markdown_with must keep its `(&str, bool, NoteExists) -> String` signature",
+        );
         let rest = &source[start + needle.len()..];
         rest[..rest
             .find("\n}\n")
@@ -3786,12 +3989,12 @@ pub(crate) mod tests {
         // tree happens to store it.
         let source = include_str!("markdown.rs").replace("\r\n", "\n");
         let needle = format!(
-            "\npub(crate) fn {}(content: &str, split_blocks: bool) -> String {{",
+            "\npub(crate) fn {}(\n    content: &str,\n    split_blocks: bool,\n    note_exists: NoteExists,\n) -> String {{",
             "convert_markdown_with"
         );
-        let start = source
-            .find(&needle)
-            .expect("convert_markdown_with must keep its `(&str, bool) -> String` signature");
+        let start = source.find(&needle).expect(
+            "convert_markdown_with must keep its `(&str, bool, NoteExists) -> String` signature",
+        );
         let rest = &source[start + needle.len()..];
         let body = &rest[..rest
             .find("\n}\n")
@@ -3917,10 +4120,10 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod split_blocks_tests {
-    use super::{convert_markdown, convert_markdown_with, BLOCK_SEPARATOR};
+    use super::{convert_markdown, convert_markdown_with, no_notes, BLOCK_SEPARATOR};
 
     fn blocks(markdown: &str) -> Vec<String> {
-        convert_markdown_with(markdown, true)
+        convert_markdown_with(markdown, true, &no_notes)
             .split(BLOCK_SEPARATOR)
             .map(str::to_string)
             .collect()
@@ -3935,7 +4138,7 @@ mod split_blocks_tests {
             include_str!("../../samples/katex-stress.md"),
             include_str!("../../samples/link-test.md"),
         ] {
-            let split = convert_markdown_with(sample, true);
+            let split = convert_markdown_with(sample, true, &no_notes);
             assert!(split.contains(BLOCK_SEPARATOR));
             assert_eq!(split.replace("\0\n", ""), convert_markdown(sample));
         }
@@ -4003,7 +4206,7 @@ mod split_blocks_tests {
 
     #[test]
     fn no_document_can_write_the_separator() {
-        let html = convert_markdown_with("a\0b\n\n$x\0y$\n\n`c\0d`\n", true);
+        let html = convert_markdown_with("a\0b\n\n$x\0y$\n\n`c\0d`\n", true, &no_notes);
         assert_eq!(html.matches(BLOCK_SEPARATOR).count(), 2, "{html:?}");
     }
 }
