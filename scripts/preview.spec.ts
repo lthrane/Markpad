@@ -1322,6 +1322,23 @@ describe('preview sanitizing', () => {
 		assert.equal(getComputedStyle(titlebar).display, 'flex');
 		assert.equal(getComputedStyle(document.body).backgroundImage, 'none');
 	});
+
+	test('a 1Password item link survives the policy, and nothing else new does', () => {
+		// `onepassword://view-item/?…` is how 1Password shares an item, and the
+		// opener scope grants it (src-tauri/capabilities/default.json). The
+		// sanitizer has to keep the href or the scope grant is never reached.
+		// The widening is that one scheme: a look-alike or another app's
+		// scheme is still dropped with its attribute.
+		const { preview } = mountApp();
+		const item = 'onepassword://view-item/?a=ACCOUNT&v=VAULT&i=ITEM';
+
+		preview.innerHTML = sanitizeMarkdownHtml(
+			`<p><a href="${item}">item</a> <a href="onepasswordx://x">a</a> <a href="vscode://file/x">b</a></p>`,
+		);
+
+		const hrefs = [...preview.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+		assert.deepEqual(hrefs, [item, null, null]);
+	});
 });
 
 describe('rich content idempotence', () => {

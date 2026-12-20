@@ -317,6 +317,7 @@ describe('local file links', () => {
 			'mailto:someone@example.com',
 			'tel:+15551234',
 			'obsidian://open?vault=x',
+			'onepassword://view-item/?a=x&v=y&i=z',
 			'data:text/csv;base64,YQ==',
 			// Protocol-relative. The app already reads this as a web address for
 			// markdown links, and reading it as a UNC path here would disagree.
@@ -981,6 +982,20 @@ describe('webview permissions the preview depends on', () => {
 		};
 		const identifiers = capability.permissions.map((p) => (typeof p === 'string' ? p : p.identifier));
 		assert.ok(identifiers.includes('opener:allow-open-path'));
+	});
+
+	test('the opener scope lets a 1Password item link open the 1Password app', () => {
+		// The sanitizer keeps `onepassword:` hrefs (src/lib/utils/sanitize.ts), and
+		// a click hands them to `openUrl`, which refuses anything outside this
+		// scope. The default scope (`allow-default-urls`) has only `mailto:`,
+		// `tel:`, `http://*` and `https://*`.
+		const capability = JSON.parse(readSource('src-tauri/capabilities/default.json')) as {
+			permissions: Array<string | { identifier: string; allow?: Array<{ url?: string }> }>;
+		};
+		const urls = capability.permissions.flatMap((p) =>
+			typeof p !== 'string' && p.identifier === 'opener:allow-open-url' ? (p.allow ?? []).map((a) => a.url) : [],
+		);
+		assert.deepEqual(urls, ['onepassword://*']);
 	});
 
 	test('the CSP that makes the remote case impossible is still the one described', () => {
