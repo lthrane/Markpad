@@ -324,7 +324,7 @@ Markpad understands Obsidian's spelling and rewrites it before rendering:
 - `[[stress-test#6. Tables|with an alias]]` → [[stress-test#6. Tables|with an alias]]
 - `[[#1. Text]]` for a heading in this document → [[#1. Text]]
 
-Type `[[#` and the headings complete here too. A wikilink **without** a heading is deliberately left as literal text: `[[Notes]]` is also how citation numbering and CommonMark reference links are written.
+Type `[[#` and the headings complete here too. A wikilink **without** a heading links only when that note is a file in the same folder as this document: `[[stress-test]]` → [[stress-test]]. Otherwise it stays literal text, since `[[1]]` is also how citation numbering is written, and a CommonMark reference definition with the same label wins over a note.
 
 ### Block ids
 
