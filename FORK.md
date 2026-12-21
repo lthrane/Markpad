@@ -5,8 +5,8 @@ upstream has its own answer to both. Each is offered upstream on its own.
 
 | Change | Branch | Upstream |
 |---|---|---|
-| A bare `[[Note]]` (and `[[Note\|alias]]`) is a link when `Note.md` is beside the document; otherwise it stays text, so `[[1]]` citations are untouched | `feature/wikilinks-to-existing-notes` | not proposed yet |
-| `onepassword://` links open the 1Password app | `feature/onepassword-links` | not proposed yet ([#1056](https://github.com/sftwrdotdev/Markpad/issues/1056) asked for other schemes and was declined) |
+| A bare `[[Note]]` (and `[[Note\|alias]]`) is a link when `Note.md` is beside the document; otherwise it stays text, so `[[1]]` citations are untouched | `feature/wikilinks-to-existing-notes` | proposed in [#1168](https://github.com/sftwrdotdev/Markpad/issues/1168) |
+| `onepassword://` links open the 1Password app | `feature/onepassword-links` | proposed as a narrower case in [#1056](https://github.com/sftwrdotdev/Markpad/issues/1056#issuecomment-7922527258), which asked for user-chosen schemes and was declined |
 
 Both branches start from upstream `master`, so each can become an upstream
 pull request as it is. This repository's `master` is upstream plus these
