@@ -158,15 +158,16 @@ jobs:
           printf '%s\n' "$CODE_SIGNING_KEY" > "$dir/key.pem"
           printf '%s\n' "$CODE_SIGNING_CHAIN" > "$dir/chain.pem"
           # The root is the chain's last certificate; it must be the pinned one.
-          awk '/BEGIN CERTIFICATE/{c=""} {c=c $0 "\n"} /END CERTIFICATE/{last=c} END{printf "%s", last}' "$dir/chain.pem" > "$dir/root.pem"
-          got=$(openssl x509 -in "$dir/root.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :)
+          awk '/BEGIN CERTIFICATE/{c=""} {c=c $0 "\n"} /END CERTIFICATE/{last=c} END{printf "%s", last}' "$dir/chain.pem" > "$RUNNER_TEMP/root.pem"
+          got=$(openssl x509 -in "$RUNNER_TEMP/root.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :)
           [ "$got" = "$AUTHENTICODE_ROOT_SHA256" ] || { echo "::error::The chain's root is $got, not the pinned $AUTHENTICODE_ROOT_SHA256."; exit 1; }
           openssl pkey -in "$dir/key.pem" -pubout | cmp -s - <(openssl x509 -in "$dir/chain.pem" -noout -pubkey) || { echo "::error::The key doesn't match the chain's first certificate."; exit 1; }
           {
             echo "AUTHENTICODE_DIR=$dir"
             echo "AUTHENTICODE_KEY=$dir/key.pem"
             echo "AUTHENTICODE_CHAIN=$dir/chain.pem"
-            echo "AUTHENTICODE_ROOT=$dir/root.pem"
+            # Public, and needed by the check after the key is gone.
+            echo "AUTHENTICODE_ROOT=$RUNNER_TEMP/root.pem"
             echo "AUTHENTICODE_LOG=$RUNNER_TEMP/signed.txt"
           } >> "$GITHUB_ENV"
 
