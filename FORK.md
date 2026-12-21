@@ -26,6 +26,9 @@ branches, plus the files below.
 - `fork/tauri.fork.json`: points the updater at this fork's releases, with
   this fork's public key. Applied at build time, so upstream's
   `src-tauri/tauri.conf.json` is unchanged.
+- `.github/workflows/test_build.yml`: the macOS entry is removed from the
+  platform matrix (the fork ships Windows only, and macOS runners often never
+  picked the job up). Linux and Windows still build on every push.
 - Upstream's `build.yml` and `publish-packages.yml` are switched off in this
   repository's Actions settings, not edited.
 

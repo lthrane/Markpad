@@ -67,16 +67,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One macOS entry, targeting the universal binary the release
-          # actually ships. Two separate arch entries cost two runners from a
-          # pool an order of magnitude smaller than the Linux and Windows
-          # ones -- macOS jobs here finish in 6-8 minutes but were waiting
-          # 20-30 for a slot -- while covering strictly less: universal
-          # compiles both architectures, so an Intel-only break still fails
-          # the check, and it fails on the same artifact the release produces.
-          - platform: 'macos-latest'
-            args: '--target universal-apple-darwin'
-            os-name: 'macos-universal'
+          # Fork (lthrane/Markpad): no macOS entry. The fork ships Windows
+          # only, and the macOS runner pool often never picks the job up, so
+          # every push failed on a cancelled job. See FORK.md.
           # The same Ubuntu build.yml releases from. This said 22.04 from the
           # commit that created this workflow and was never revisited, while
           # build.yml moved to 24.04 and has been maintained there -- #463's
