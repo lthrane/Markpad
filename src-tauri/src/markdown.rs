@@ -61,9 +61,29 @@ pub(crate) fn no_notes(_: &str) -> bool {
 /// The [`NoteExists`] for the document at `document_path`: a note exists when
 /// it is a file in that document's folder (or under it, for `[[sub/Notes]]`).
 /// `None` (an unsaved buffer) and a path with no folder are [`no_notes`].
+///
+/// Only a plain relative path below the folder is looked up. This runs on
+/// every render, outline and colouring pass, with no click: joining a UNC
+/// target (`[[\\host\share\x]]`, `[[//host/share/x]]`) would replace the
+/// folder and make Windows connect to that host over SMB, offering the user's
+/// NTLM credentials to whoever wrote the document. Absolute and drive paths
+/// and `..` are refused with it, so a document can only ask about its own
+/// folder's contents.
 pub(crate) fn note_exists_beside(document_path: Option<&str>) -> impl Fn(&str) -> bool + '_ {
     let folder = document_path.and_then(|path| Path::new(path).parent());
-    move |note: &str| folder.is_some_and(|folder| folder.join(note).is_file())
+    move |note: &str| {
+        is_plain_relative_note(note) && folder.is_some_and(|folder| folder.join(note).is_file())
+    }
+}
+
+/// Whether `note` names something inside a folder rather than anywhere else:
+/// no leading separator (root or UNC), no drive or other prefix (`C:`,
+/// `\\?\`), no `..`. Checked on the text, with both separators, so the rule
+/// is the same on every platform the document might be opened on.
+fn is_plain_relative_note(note: &str) -> bool {
+    !note.starts_with(['/', '\\'])
+        && !note.contains(':')
+        && note.split(['/', '\\']).all(|part| part != "..")
 }
 /// ` ^block-id` at the end of a line. The leading whitespace is captured
 /// because Obsidian also accepts a block id alone on the line after the block
@@ -3627,6 +3647,45 @@ pub(crate) mod tests {
         assert!(!note_exists_beside(None)("Notes.md"));
 
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    // A bare wikilink is looked up on every render with no click, so a
+    // document must not be able to point the lookup anywhere but its own
+    // folder: a UNC target would make Windows offer the user's NTLM
+    // credentials to the host it names (found in a security review of this
+    // fork's change).
+    #[test]
+    fn a_note_is_only_looked_up_inside_the_documents_folder() {
+        let root = std::env::temp_dir().join(format!("markpad-outside-{}", std::process::id()));
+        let folder = root.join("docs");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(root.join("Outside.md"), "").unwrap();
+        let document = folder.join("Readme.md");
+        let beside = note_exists_beside(document.to_str());
+        let outside = root.join("Outside.md");
+
+        assert!(!beside("../Outside.md"), "a parent folder is outside");
+        assert!(!beside("docs/../../Outside.md"));
+        assert!(!beside("..\\Outside.md"));
+        assert!(
+            !beside(outside.to_str().unwrap()),
+            "an absolute path is outside"
+        );
+        for target in [
+            "\\\\host\\share\\Notes.md",
+            "//host/share/Notes.md",
+            "\\\\?\\UNC\\host\\share\\Notes.md",
+            "/etc/Notes.md",
+            "C:/Users/Notes.md",
+            "C:Notes.md",
+        ] {
+            assert!(!is_plain_relative_note(target), "{target}");
+        }
+        assert!(is_plain_relative_note("Notes.md"));
+        assert!(is_plain_relative_note("sub/deep\\Notes.md"));
+        assert!(is_plain_relative_note("Caddy – Claude Handoff.md"));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
