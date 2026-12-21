@@ -1,14 +1,21 @@
-# The fork's release: Windows x64 only, signed for the updater with the fork's
-# own key. Upstream's build.yml and publish-packages.yml are disabled in this
-# repository's settings, not edited, so syncing with upstream stays a merge.
+# The fork's release: Windows x64 only, Authenticode-signed with the fork's
+# own code-signing certificate and signed for the updater with the fork's own
+# updater key. Upstream's build.yml and publish-packages.yml are disabled in
+# this repository's settings, not edited, so syncing with upstream stays a merge.
 #
-# The key never meets the build. `build` installs the whole npm and cargo
-# dependency tree and gets no secret: it makes an unsigned installer (the
-# updater artifacts are switched off in fork/tauri.fork.json). `sign` runs in
-# the protected `release` environment, whose only secret is a 1Password service
-# account token that can read one vault (the signing key and its password); it
-# installs nothing but the pinned Tauri CLI, signs the installer, and publishes
-# the release with latest.json.
+# The keys never meet the build. `build` installs the whole npm and cargo
+# dependency tree and gets no secret: it compiles Markpad.exe and stops before
+# packaging. `sign` runs in the protected `release` environment, whose only
+# secret is a 1Password service account token that can read one vault (the two
+# keys); it installs nothing from npm or crates.io but the pinned Tauri CLI,
+# packages the NSIS installer on Linux, Authenticode-signing the app, the
+# uninstaller, the installer's plugins and the installer itself as it goes
+# (fork/sign-pe.sh), checks every signature (fork/verify-pe.sh), signs the
+# installer for the updater, and publishes the release with latest.json.
+#
+# The certificate is self-signed under Leon Thrane's own root: Windows itself
+# doesn't trust it (SmartScreen still warns), Leon's Windows App Control policy
+# does, by root and subject. Both are pinned below.
 #
 # Versions: upstream's version plus `-leon-thrane.N`, N counting this fork's
 # releases of that upstream version. Stamped into the manifests for the build
@@ -79,34 +86,55 @@ jobs:
           (cd src-tauri && cargo update -p Markpad --precise "$VERSION")
           grep -m1 '^version' src-tauri/Cargo.toml
 
-      - name: Build the Windows installer
-        run: npm run tauri build -- --bundles nsis --config fork/tauri.fork.json
+      # Compiled only: packaging signs, so it happens in `sign`.
+      - name: Build Markpad.exe
+        run: npm run tauri build -- --no-bundle --config fork/tauri.fork.json
 
       - uses: actions/upload-artifact@v7
         with:
-          name: installer
-          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          name: app
+          path: src-tauri/target/release/Markpad.exe
           if-no-files-found: error
           retention-days: 1
 
   sign:
     needs: [version, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: release
     permissions:
       contents: write
+    env:
+      # What Leon's Windows App Control policy trusts: this root (SHA-256 of
+      # the certificate) and this signer. A renewed leaf under the same root
+      # and subject needs no change here or in the policy.
+      AUTHENTICODE_ROOT_SHA256: 126361E3ED7993E5C8E6035A71242E27070F4268AC030BFAEDE9D18696892ADD
+      AUTHENTICODE_SUBJECT: CN=Leon Thrane (Markpad)
+      TARGET: x86_64-pc-windows-msvc
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
-          name: installer
-          path: dist
+          name: app
+          path: src-tauri/target/x86_64-pc-windows-msvc/release
+
+      - name: Install NSIS and osslsigncode
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nsis osslsigncode p7zip-full
 
       - name: Install the Tauri CLI
         run: npm install --global --ignore-scripts "@tauri-apps/cli@${{ needs.version.outputs.tauri_cli }}"
 
+      - name: Stamp the fork version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          jq --arg v "$VERSION" '.version = $v' package.json > package.json.new && mv package.json.new package.json
+          sed -i -E "0,/^version = \".*\"/s//version = \"$VERSION\"/" src-tauri/Cargo.toml
+
       # 1Password's own action, pinned to the commit of v5.0.2.
-      - name: Read the signing key from 1Password
+      - name: Read the keys from 1Password
         id: key
         uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8
         with:
@@ -115,6 +143,70 @@ jobs:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
           PRIVATE_KEY: op://gja3ooo4hhjzyuvzumtlsfwgde/yuyikmcfqho6kcgmjaa5iimnaq/private_key
           PASSWORD: op://gja3ooo4hhjzyuvzumtlsfwgde/yuyikmcfqho6kcgmjaa5iimnaq/password
+          CODE_SIGNING_KEY: op://gja3ooo4hhjzyuvzumtlsfwgde/pujma3yu6dyr7p5mkpibycw5wa/credential
+          CODE_SIGNING_CHAIN: op://gja3ooo4hhjzyuvzumtlsfwgde/pujma3yu6dyr7p5mkpibycw5wa/certificate
+
+      # osslsigncode reads the key from a file: it lives in RAM (/dev/shm) for
+      # this job only and is removed by the step after packaging.
+      - name: Put the code-signing key in RAM
+        env:
+          CODE_SIGNING_KEY: ${{ steps.key.outputs.CODE_SIGNING_KEY }}
+          CODE_SIGNING_CHAIN: ${{ steps.key.outputs.CODE_SIGNING_CHAIN }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d /dev/shm/authenticode.XXXXXX)
+          printf '%s\n' "$CODE_SIGNING_KEY" > "$dir/key.pem"
+          printf '%s\n' "$CODE_SIGNING_CHAIN" > "$dir/chain.pem"
+          # The root is the chain's last certificate; it must be the pinned one.
+          awk '/BEGIN CERTIFICATE/{c=""} {c=c $0 "\n"} /END CERTIFICATE/{last=c} END{printf "%s", last}' "$dir/chain.pem" > "$dir/root.pem"
+          got=$(openssl x509 -in "$dir/root.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :)
+          [ "$got" = "$AUTHENTICODE_ROOT_SHA256" ] || { echo "::error::The chain's root is $got, not the pinned $AUTHENTICODE_ROOT_SHA256."; exit 1; }
+          openssl pkey -in "$dir/key.pem" -pubout | cmp -s - <(openssl x509 -in "$dir/chain.pem" -noout -pubkey) || { echo "::error::The key doesn't match the chain's first certificate."; exit 1; }
+          {
+            echo "AUTHENTICODE_DIR=$dir"
+            echo "AUTHENTICODE_KEY=$dir/key.pem"
+            echo "AUTHENTICODE_CHAIN=$dir/chain.pem"
+            echo "AUTHENTICODE_ROOT=$dir/root.pem"
+            echo "AUTHENTICODE_LOG=$RUNNER_TEMP/signed.txt"
+          } >> "$GITHUB_ENV"
+
+      # The installer loads plugins from NSIS's own folder too (UserInfo.dll),
+      # which Tauri's signCommand never sees; Windows App Control blocks an
+      # unsigned DLL just like an unsigned program. Signed in place on this
+      # throwaway runner.
+      - name: Sign NSIS's own plugins
+        run: |
+          set -euo pipefail
+          plugins=/usr/share/nsis/Plugins/x86-unicode
+          work=$(mktemp -d)
+          cp "$plugins"/*.dll "$work"/
+          for dll in "$work"/*.dll; do bash fork/sign-pe.sh "$dll"; done
+          sudo cp "$work"/*.dll "$plugins"/
+
+      - name: Package and Authenticode-sign the installer
+        run: |
+          set -euo pipefail
+          sign="{\"bundle\":{\"windows\":{\"signCommand\":{\"cmd\":\"bash\",\"args\":[\"$GITHUB_WORKSPACE/fork/sign-pe.sh\",\"%1\"]}}}}"
+          tauri bundle --ci --bundles nsis --target "$TARGET" --config fork/tauri.fork.json --config "$sign"
+          mkdir dist && cp src-tauri/target/$TARGET/release/bundle/nsis/*-setup.exe dist/
+          echo "Signed:"; cat "$AUTHENTICODE_LOG"
+
+      - name: Remove the code-signing key
+        if: always()
+        run: '[ -z "${AUTHENTICODE_DIR:-}" ] || rm -rf "$AUTHENTICODE_DIR"'
+
+      # Independent of the signing: the installer, and the app and plugins
+      # inside it, chain to the pinned root with the expected signer. The
+      # uninstaller is built inside makensis and can't be taken out again;
+      # sign-pe.sh verified it as it signed it, and the log must show it.
+      - name: Check the Authenticode signatures
+        run: |
+          set -euo pipefail
+          setup=$(ls dist/*-setup.exe)
+          7z x -y -oinside "$setup" > /dev/null
+          ls inside/Markpad.exe > /dev/null
+          bash fork/verify-pe.sh "$setup" inside/Markpad.exe inside/\$PLUGINSDIR/*.dll
+          grep -q '/makensis' "$AUTHENTICODE_LOG" || { echo "::error::The uninstaller wasn't signed."; exit 1; }
 
       - name: Sign the installer
         env:
@@ -151,7 +243,7 @@ jobs:
           - Installer: \`$name\`
           - SHA-256: \`$sha\`
 
-          The installer is not Authenticode-signed: Windows SmartScreen shows it as an unrecognized app.
+          Authenticode-signed with Leon Thrane's own code-signing certificate ($AUTHENTICODE_SUBJECT), which Windows itself doesn't trust: SmartScreen shows the installer as an unrecognized app.
           NOTES
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Markpad $VERSION" --notes-file notes.md "$setup" "$setup.sig" latest.json

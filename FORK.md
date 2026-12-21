@@ -16,8 +16,11 @@ branches, plus the files below.
 
 - `.github/workflows/fork-release.yml`: Windows x64 releases, versioned
   `<upstream version>-leon-thrane.<n>`, signed for the built-in updater with
-  this fork's own key. The key is read from 1Password inside the protected
-  `release` environment by a job that builds nothing.
+  this fork's own key and Authenticode-signed with Leon Thrane's own
+  code-signing certificate. The keys are read from 1Password inside the
+  protected `release` environment by a job that compiles nothing: it packages
+  the installer from the app the build job compiled, signing as it goes
+  (`fork/sign-pe.sh`), and checks every signature (`fork/verify-pe.sh`).
 - `.github/workflows/fork-sync.yml`: every Monday, opens a pull request when
   upstream has published a release that `master` does not contain.
 - `fork/tauri.fork.json`: points the updater at this fork's releases, with
@@ -30,8 +33,10 @@ branches, plus the files below.
 
 Download `Markpad_<version>_x64-setup.exe` from the
 [latest release](https://github.com/lthrane/Markpad/releases/latest) and run
-it. It installs over upstream Markpad. The installer is not
-Authenticode-signed, so Windows SmartScreen calls it an unrecognized app.
+it. It installs over upstream Markpad. The installer and the app are signed with a
+self-signed certificate (`CN=Leon Thrane (Markpad)`) that only Leon's own
+Windows App Control policy trusts, so Windows SmartScreen still calls the
+installer an unrecognized app.
 
 Once installed, the app offers this fork's later releases itself.
 
